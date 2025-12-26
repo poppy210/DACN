@@ -1,0 +1,401 @@
+import os
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from torchvision import models, transforms
+from torchvision.utils import save_image
+import matplotlib.pyplot as plt
+from skimage.segmentation import felzenszwalb
+from tqdm import tqdm
+
+# --- CẤU HÌNH ( [cite: 825-830]) ---
+CONFIG = {
+    "IMG_SIZE": 256,
+    "BATCH_SIZE": 8,       # [cite: 825]
+    "LR": 2e-4,            # [cite: 826]
+    "EPOCHS": 20,          # [cite: 828]
+    "PRETRAIN_EPOCHS": 10, # [cite: 827]
+    "DEVICE": "cuda" if torch.cuda.is_available() else "cpu",
+    "DATA_DIR": "./dataset", # Cấu trúc: dataset/real, dataset/anime
+    "CHECKPOINT_DIR": "./checkpoints"
+}
+
+if not os.path.exists(CONFIG["CHECKPOINT_DIR"]):
+    os.makedirs(CONFIG["CHECKPOINT_DIR"])
+
+# --- PHẦN 1: CÁC BỘ TRÍCH XUẤT ĐẶC TRƯNG (WHITE-BOX REPRESENTATIONS) ---
+
+
+def guided_filter(image, d=5, sigmaColor=200, sigmaSpace=200):
+    """
+    Trích xuất Surface Representation: Làm mịn nhưng giữ cạnh.
+    Tài liệu dùng cv2.bilateralFilter để mô phỏng[cite: 796, 797].
+    """
+    return cv2.bilateralFilter(image, d, sigmaColor, sigmaSpace)
+
+def random_color_shift(image, alpha=0.8):
+    """
+    Trích xuất Texture Representation: Dịch chuyển màu ngẫu nhiên [cite: 798-808].
+    """
+    # Chuyển đổi RGB sang Gray (Y channel giả lập)
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    gray = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB) # Trả về 3 kênh để tính toán
+    
+    # Tạo các hệ số beta ngẫu nhiên từ -1 đến 1 [cite: 806]
+    beta = np.random.uniform(-1, 1, 3)
+    
+    # Công thức: (1-alpha) * (Image * beta) + alpha * Gray [cite: 808]
+    # Lưu ý: Cần chuẩn hóa về float để tính toán
+    image_float = image.astype(np.float32) / 255.0
+    gray_float = gray.astype(np.float32) / 255.0
+    
+    shifted = (1 - alpha) * (image_float * beta) + alpha * gray_float
+    shifted = np.clip(shifted, 0, 1) * 255.0
+    return shifted.astype(np.uint8)
+
+def extract_structure(image):
+    """
+    Trích xuất Structure Representation: Sử dụng Felzenszwalb superpixel[cite: 791].
+    Tạo các mảng màu phẳng (Celluloid style).
+    """
+    # Felzenszwalb segmentation
+    segments = felzenszwalb(image, scale=100, sigma=0.5, min_size=50)
+    
+    # Tô màu trung bình cho từng vùng (segment)
+    structure_img = np.zeros_like(image)
+    for i in np.unique(segments):
+        mask = (segments == i)
+        # Tính màu trung bình của vùng
+        mean_color = image[mask].mean(axis=0)
+        structure_img[mask] = mean_color
+        
+    return structure_img
+
+# --- PHẦN 2: DATASET LOADER ---
+# Xử lý dữ liệu đầu vào, resize và chuẩn hóa [cite: 769-771]
+
+class CartoonDataset(Dataset):
+    def __init__(self, root_dir, mode='train'):
+        self.root_dir = root_dir
+        self.mode = mode
+        self.real_paths = [os.path.join(root_dir, 'real', x) for x in os.listdir(os.path.join(root_dir, 'real'))]
+        self.anime_paths = [os.path.join(root_dir, 'anime', x) for x in os.listdir(os.path.join(root_dir, 'anime'))]
+        
+        # Transform: Resize 256x256, Normalize [-1, 1] [cite: 770, 771, 1001]
+        self.transform = transforms.Compose([
+            transforms.ToPILImage(),
+            transforms.Resize((CONFIG["IMG_SIZE"], CONFIG["IMG_SIZE"])),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5))
+        ])
+
+    def __len__(self):
+        return max(len(self.real_paths), len(self.anime_paths))
+
+    def __getitem__(self, idx):
+        # Lấy ảnh thực
+        real_img = cv2.imread(self.real_paths[idx % len(self.real_paths)])
+        real_img = cv2.cvtColor(real_img, cv2.COLOR_BGR2RGB) # [cite: 779]
+        
+        # Lấy ảnh anime
+        anime_img = cv2.imread(self.anime_paths[idx % len(self.anime_paths)])
+        anime_img = cv2.cvtColor(anime_img, cv2.COLOR_BGR2RGB)
+
+        # Xử lý các Representations cho White-box
+        # 1. Surface (Làm mịn)
+        surface_img = guided_filter(real_img)
+        
+        # 2. Structure (Superpixel) - Lưu ý: Chạy cái này online rất chậm, thực tế nên pre-process
+        # Để demo chạy được, ta sẽ dùng thuật toán đơn giản hơn hoặc giả định đã pre-process
+        # Ở đây tôi dùng guided_filter thay thế tạm thời cho structure để code chạy nhanh,
+        # nếu bạn muốn chính xác theo tài liệu, hãy dùng hàm `extract_structure(real_img)`
+        structure_img = extract_structure(real_img) 
+
+        # 3. Texture (Anime gốc được dùng để tính Texture loss qua Discriminator)
+        
+        # Chuyển đổi sang Tensor
+        real_tensor = self.transform(real_img)
+        anime_tensor = self.transform(anime_img)
+        surface_tensor = self.transform(surface_img)
+        structure_tensor = self.transform(structure_img)
+        
+        return real_tensor, anime_tensor, surface_tensor, structure_tensor
+
+# --- PHẦN 3: KIẾN TRÚC MẠNG (GENERATOR & DISCRIMINATOR) ---
+# Dựa trên Hình 2.5 [cite: 491] và Hình 2.6 [cite: 532]
+
+class ResBlock(nn.Module):
+    """Residual Block dùng trong Generator [cite: 819]"""
+    def __init__(self, channels):
+        super(ResBlock, self).__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(channels, channels, 3, 1, 1, bias=False),
+            nn.InstanceNorm2d(channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, channels, 3, 1, 1, bias=False),
+            nn.InstanceNorm2d(channels)
+        )
+
+    def forward(self, x):
+        return x + self.conv(x)
+
+class Generator(nn.Module):
+    """
+    Kiến trúc U-Net like Generator [cite: 815-820].
+    Down-sampling -> ResBlocks -> Up-sampling.
+    """
+    def __init__(self):
+        super(Generator, self).__init__()
+        
+        # Down-sampling [cite: 817]
+        self.down = nn.Sequential(
+            nn.Conv2d(3, 64, 7, 1, 3, bias=False), # k7n64s1
+            nn.InstanceNorm2d(64),
+            nn.ReLU(inplace=True),
+            
+            nn.Conv2d(64, 128, 3, 2, 1, bias=False), # Down 1
+            nn.Conv2d(128, 128, 3, 1, 1, bias=False),
+            nn.InstanceNorm2d(128),
+            nn.ReLU(inplace=True),
+            
+            nn.Conv2d(128, 256, 3, 2, 1, bias=False), # Down 2
+            nn.Conv2d(256, 256, 3, 1, 1, bias=False),
+            nn.InstanceNorm2d(256),
+            nn.ReLU(inplace=True)
+        )
+        
+        # 4 Residual Blocks [cite: 819]
+        self.res_blocks = nn.Sequential(
+            ResBlock(256), ResBlock(256), ResBlock(256), ResBlock(256)
+        )
+        
+        # Up-sampling [cite: 820]
+        self.up = nn.Sequential(
+            nn.ConvTranspose2d(256, 128, 3, 2, 1, output_padding=1, bias=False),
+            nn.Conv2d(128, 128, 3, 1, 1, bias=False),
+            nn.InstanceNorm2d(128),
+            nn.ReLU(inplace=True),
+            
+            nn.ConvTranspose2d(128, 64, 3, 2, 1, output_padding=1, bias=False),
+            nn.Conv2d(64, 64, 3, 1, 1, bias=False),
+            nn.InstanceNorm2d(64),
+            nn.ReLU(inplace=True),
+            
+            nn.Conv2d(64, 3, 7, 1, 3, bias=False),
+            nn.Tanh() # Output [-1, 1]
+        )
+
+    def forward(self, x):
+        x = self.down(x)
+        x = self.res_blocks(x)
+        x = self.up(x)
+        return x
+
+class Discriminator(nn.Module):
+    """
+    PatchGAN Discriminator với Spectral Normalization[cite: 821, 822].
+    Sử dụng Leaky ReLU alpha=0.2[cite: 823].
+    """
+    def __init__(self):
+        super(Discriminator, self).__init__()
+        
+        def discriminator_block(in_filters, out_filters, normalize=True):
+            layers = [nn.utils.spectral_norm(nn.Conv2d(in_filters, out_filters, 3, 2, 1))] # Spectral Norm [cite: 507]
+            if normalize:
+                layers.append(nn.InstanceNorm2d(out_filters))
+            layers.append(nn.LeakyReLU(0.2, inplace=True)) # [cite: 823]
+            return layers
+
+        self.model = nn.Sequential(
+            *discriminator_block(3, 32, normalize=False),
+            *discriminator_block(32, 64),
+            *discriminator_block(64, 128),
+            nn.Conv2d(128, 128, 3, 1, 1),
+            nn.InstanceNorm2d(128),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(128, 1, 3, 1, 1) # PatchGAN output
+        )
+
+    def forward(self, x):
+        return self.model(x)
+
+# --- PHẦN 4: LOSS FUNCTIONS & VGG ---
+# Hàm mất mát tổng thể theo phương trình 
+
+class VGG19(nn.Module):
+    """Sử dụng VGG19 pretrained để tính Content Loss [cite: 556]"""
+    def __init__(self):
+        super(VGG19, self).__init__()
+        vgg = models.vgg19(pretrained=True).features
+        self.model = nn.Sequential(*list(vgg.children())[:26]).eval() # Lấy đến block4_conv4
+        for param in self.model.parameters():
+            param.requires_grad = False
+            
+    def forward(self, x):
+        return self.model(x)
+
+def total_variation_loss(x):
+    """L_tv: Làm mượt ảnh [cite: 403]"""
+    h, w = x.shape[2], x.shape[3]
+    return torch.sum(torch.abs(x[:, :, :, :-1] - x[:, :, :, 1:])) + \
+           torch.sum(torch.abs(x[:, :, :-1, :] - x[:, :, 1:, :]))
+
+# --- PHẦN 5: TRAINING LOOP ---
+# Dựa trên quy trình mô tả trong mục 3.2.4 và đoạn code mẫu [cite: 848]
+
+def train():
+    print(f"Bắt đầu huấn luyện trên thiết bị: {CONFIG['DEVICE']}")
+    
+    # Dataset
+    dataset = CartoonDataset(CONFIG["DATA_DIR"])
+    dataloader = DataLoader(dataset, batch_size=CONFIG["BATCH_SIZE"], shuffle=True, num_workers=0)
+    
+    # Models
+    generator = Generator().to(CONFIG["DEVICE"])
+    discriminator = Discriminator().to(CONFIG["DEVICE"])
+    vgg = VGG19().to(CONFIG["DEVICE"])
+    
+    # Optimizers [cite: 826]
+    optimizer_G = optim.Adam(generator.parameters(), lr=CONFIG["LR"], betas=(0.5, 0.999))
+    optimizer_D = optim.Adam(discriminator.parameters(), lr=CONFIG["LR"], betas=(0.5, 0.999))
+    
+    # Loss functions
+    criterion_gan = nn.MSELoss() # LSGAN
+    criterion_l1 = nn.L1Loss()
+    
+    # Trọng số Loss (Tham khảo các nghiên cứu White-box, tài liệu không ghi số cụ thể của lambda)
+    lambda_surface = 0.1
+    lambda_texture = 1
+    lambda_structure = 200
+    lambda_content = 200
+    lambda_tv = 10000
+
+    for epoch in range(CONFIG["EPOCHS"]):
+        pbar = tqdm(dataloader)
+        for i, (real, anime, surface_target, structure_target) in enumerate(pbar):
+            
+            real = real.to(CONFIG["DEVICE"])
+            anime = anime.to(CONFIG["DEVICE"])
+            surface_target = surface_target.to(CONFIG["DEVICE"])
+            structure_target = structure_target.to(CONFIG["DEVICE"])
+            
+            # --- TRAIN GENERATOR ---
+            optimizer_G.zero_grad()
+            
+            generated = generator(real)
+            
+            # 1. Adversarial Loss (Surface & Texture)
+            # Discriminator phân biệt ảnh sinh ra với ảnh Anime thật
+            d_gen = discriminator(generated)
+            loss_adv = criterion_gan(d_gen, torch.ones_like(d_gen))
+            
+            # 2. Content Loss [cite: 408]
+            vgg_real = vgg(real)
+            vgg_gen = vgg(generated)
+            loss_content = criterion_l1(vgg_gen, vgg_real)
+            
+            # 3. Structure Loss [cite: 374]
+            # So sánh feature VGG của ảnh sinh ra và ảnh Structure representation
+            vgg_structure = vgg(structure_target)
+            loss_structure = criterion_l1(vgg_gen, vgg_structure)
+            
+            # 4. Total Variation Loss [cite: 403]
+            loss_tv = total_variation_loss(generated)
+            
+            # Tổng hợp Loss G 
+            loss_G = loss_adv + \
+                     lambda_content * loss_content + \
+                     lambda_structure * loss_structure + \
+                     lambda_tv * loss_tv
+                     
+            loss_G.backward()
+            optimizer_G.step()
+            
+            # --- TRAIN DISCRIMINATOR ---
+            optimizer_D.zero_grad()
+            
+            # Real Anime
+            d_real = discriminator(anime)
+            loss_real = criterion_gan(d_real, torch.ones_like(d_real))
+            
+            # Fake Anime (Generated)
+            d_fake = discriminator(generated.detach())
+            loss_fake = criterion_gan(d_fake, torch.zeros_like(d_fake))
+            
+            # Gray Anime (để tránh D dựa quá nhiều vào màu sắc, tăng cường Texture learning) [cite: 389-391]
+            # Trong code đơn giản này, ta tính D loss trung bình
+            loss_D = 0.5 * (loss_real + loss_fake)
+            
+            loss_D.backward()
+            optimizer_D.step()
+            
+            pbar.set_description(f"Epoch {epoch+1}/{CONFIG['EPOCHS']} | G Loss: {loss_G.item():.4f} | D Loss: {loss_D.item():.4f}")
+
+        # Lưu checkpoint sau mỗi epoch [cite: 850-853]
+        torch.save(generator.state_dict(), f"{CONFIG['CHECKPOINT_DIR']}/generator_epoch_{epoch+1}.pth")
+        
+        # Lưu ảnh test
+        with torch.no_grad():
+            sample = generated[0] * 0.5 + 0.5 # Denormalize
+            save_image(sample, f"{CONFIG['CHECKPOINT_DIR']}/sample_{epoch+1}.jpg")
+
+def inference(image_path):
+    """Hàm chạy thử nghiệm (Inference) theo mô tả Chương 4 [cite: 991-1008]"""
+    print(f"Đang xử lý ảnh: {image_path}")
+    
+    # Load Model
+    model = Generator().to(CONFIG["DEVICE"])
+    # Load weights mới nhất
+    try:
+        weights = torch.load(f"{CONFIG['CHECKPOINT_DIR']}/generator_epoch_{CONFIG['EPOCHS']}.pth")
+        model.load_state_dict(weights)
+        print("Đã tải trọng số thành công.")
+    except:
+        print("Chưa có trọng số, vui lòng train trước.")
+        return
+
+    model.eval()
+    
+    # Preprocess [cite: 998-1002]
+    img = cv2.imread(image_path)
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    transform = transforms.Compose([
+        transforms.ToPILImage(),
+        transforms.Resize((CONFIG["IMG_SIZE"], CONFIG["IMG_SIZE"])),
+        transforms.ToTensor(),
+        transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    ])
+    img_tensor = transform(img).unsqueeze(0).to(CONFIG["DEVICE"])
+    
+    # Inference [cite: 1004]
+    with torch.no_grad():
+        output = model(img_tensor)
+    
+    # Postprocess [cite: 1008]
+    output = output.squeeze(0).cpu() * 0.5 + 0.5
+    save_image(output, "result.jpg")
+    print("Kết quả đã lưu tại result.jpg")
+
+if __name__ == "__main__":
+    # Tạo dữ liệu giả để code chạy được ngay nếu chưa có dataset thật
+    if not os.path.exists("./dataset/real"):
+        os.makedirs("./dataset/real")
+        os.makedirs("./dataset/anime")
+        # Tạo ảnh đen trắng giả
+        dummy = np.zeros((256, 256, 3), dtype=np.uint8)
+        cv2.imwrite("./dataset/real/1.jpg", dummy)
+        cv2.imwrite("./dataset/anime/1.jpg", dummy)
+        
+    # Chế độ: 'train' hoặc 'test'
+    MODE = 'train' 
+    
+    if MODE == 'train':
+        train()
+    else:
+        # Tạo file ảnh test giả
+        dummy_test = np.zeros((256, 256, 3), dtype=np.uint8)
+        cv2.imwrite("test_input.jpg", dummy_test)
+        inference("test_input.jpg")
